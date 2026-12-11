@@ -30,19 +30,25 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import cv2
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.utils import ImageReader, simpleSplit
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.pdfgen import canvas
 
 from . import APP_TITLE, imaging, mail, render, report
 from .config import Config
+from .resources import find_render_font
 
-# A4 portrait at 200 dpi. 200 keeps a 1348 px scan close to its native size.
+# Receipt images are sized for A4 portrait at 200 dpi, which keeps a 1348 px scan
+# close to its native size. The layout below is in those pixels (see PT).
 PAGE_DPI = 200
 PAGE_W, PAGE_H = 1654, 2339
 MARGIN = 80
 
 # Scans are already black on white, and renders are black text on white, so a
-# fixed threshold loses nothing, and 1-bit pages let Pillow write CCITT G4: about
-# a tenth of the size of 8-bit JPEG pages, and crisp where JPEG blurs text.
+# fixed threshold loses nothing and the image compresses far better.
 THRESHOLD = 170
 
 # When fitting a whole receipt on one page would shrink it below this share of the
@@ -275,153 +281,8 @@ def index_model(
     )
 
 
-class _Fonts:
-    def __init__(self, hint: str = "") -> None:
-        self._hint = hint
-        self._cache: dict[int, ImageFont.ImageFont] = {}
 
-    def __call__(self, size: int) -> ImageFont.ImageFont:
-        if size not in self._cache:
-            self._cache[size] = render._load_font(self._hint, size)
-        return self._cache[size]
-
-
-def _fit(draw: ImageDraw.ImageDraw, text: str, font, limit: int) -> str:
-    """Shorten with an ellipsis until `text` fits in `limit` pixels."""
-    if draw.textlength(text, font=font) <= limit:
-        return text
-    while text and draw.textlength(text + "…", font=font) > limit:
-        text = text[:-1]
-    return text.rstrip() + "…"
-
-
-def _blank() -> Image.Image:
-    return Image.new("L", (PAGE_W, PAGE_H), 255)
-
-
-def _binarize(page: Image.Image) -> Image.Image:
-    return page.point(lambda value: 255 if value >= THRESHOLD else 0).convert("1")
-
-
-# -- index pages --------------------------------------------------------------
-def _index_pages(model: IndexModel, fonts: _Fonts) -> list[Image.Image]:
-    right = PAGE_W - MARGIN
-    columns = {"number": MARGIN, "date": MARGIN + 90, "category": MARGIN + 330}
-    detail_x = MARGIN + 720
-    amount_right = right - 130
-
-    pages = []
-    chunks = [
-        model.entries[i : i + INDEX_ROWS_PER_PAGE]
-        for i in range(0, max(len(model.entries), 1), INDEX_ROWS_PER_PAGE)
-    ] or [[]]
-    for position, chunk in enumerate(chunks):
-        page = _blank()
-        draw = ImageDraw.Draw(page)
-        draw.text((MARGIN, MARGIN), model.title, font=fonts(54), fill=0)
-        draw.text(
-            (MARGIN, MARGIN + 74),
-            f"{len(model.entries)} entr{'y' if len(model.entries) == 1 else 'ies'}"
-            f" · page {position + 1} of {len(chunks)} of the index",
-            font=fonts(28),
-            fill=0,
-        )
-
-        y = MARGIN + 150
-        head = fonts(26)
-        draw.text((columns["number"], y), "#", font=head, fill=0)
-        draw.text((columns["date"], y), "Date", font=head, fill=0)
-        draw.text((columns["category"], y), "Category", font=head, fill=0)
-        draw.text((detail_x, y), "Expense Detail", font=head, fill=0)
-        draw.text(
-            (amount_right - draw.textlength("Amount", font=head), y),
-            "Amount",
-            font=head,
-            fill=0,
-        )
-        draw.text(
-            (right - draw.textlength("Page", font=head), y), "Page", font=head, fill=0
-        )
-        y += 42
-        draw.line([(MARGIN, y), (right, y)], fill=0, width=2)
-        y += 12
-
-        body = fonts(30)
-        for entry in chunk:
-            draw.text((columns["number"], y), str(entry.number), font=body, fill=0)
-            draw.text((columns["date"], y), entry.date, font=body, fill=0)
-            draw.text(
-                (columns["category"], y),
-                _fit(draw, entry.category, body, detail_x - columns["category"] - 24),
-                font=body,
-                fill=0,
-            )
-            draw.text(
-                (detail_x, y),
-                _fit(draw, entry.detail, body, amount_right - 240 - detail_x),
-                font=body,
-                fill=0,
-            )
-            amount = _fit(draw, entry.amount, body, 260)
-            draw.text(
-                (amount_right - draw.textlength(amount, font=body), y),
-                amount,
-                font=body,
-                fill=0,
-            )
-            number = str(entry.page)
-            draw.text(
-                (right - draw.textlength(number, font=body), y),
-                number,
-                font=body,
-                fill=0,
-            )
-            y += INDEX_ROW_H
-
-        if position == len(chunks) - 1 and model.totals:
-            y += 16
-            draw.line([(MARGIN, y), (right, y)], fill=0, width=2)
-            y += 18
-            draw.text((MARGIN, y), "Total", font=fonts(36), fill=0)
-            totals = _fit(draw, model.totals, fonts(36), PAGE_W - 2 * MARGIN - 160)
-            draw.text(
-                (right - draw.textlength(totals, font=fonts(36)), y),
-                totals,
-                font=fonts(36),
-                fill=0,
-            )
-        pages.append(_binarize(page))
-    return pages
-
-
-# -- receipt pages ------------------------------------------------------------
-def _placeholder(row: Mapping, fonts: _Fonts) -> Image.Image:
-    """Stand-in for an entry with no image: a notice and whatever text was kept."""
-    width = PAGE_W - 2 * MARGIN
-    heading, body = fonts(40), fonts(30)
-    scratch = ImageDraw.Draw(Image.new("L", (width, 10), 255))
-
-    lines: list[str] = []
-    for paragraph in str(_field(row, "ocr_text") or "").splitlines():
-        lines.extend(
-            render._wrap(scratch, render._sanitize(paragraph), body, width) or [""]
-        )
-    if len(lines) > PLACEHOLDER_MAX_LINES:
-        lines = lines[:PLACEHOLDER_MAX_LINES] + ["…"]
-
-    height = 120 + 44 * len(lines)
-    image = Image.new("L", (width, height), 255)
-    draw = ImageDraw.Draw(image)
-    draw.text((0, 0), "No image on file for this entry.", font=heading, fill=0)
-    if lines:
-        draw.text((0, 62), "Text recorded when it was saved:", font=body, fill=0)
-    y = 120
-    for line in lines:
-        draw.text((0, y), line, font=body, fill=0)
-        y += 44
-    return image
-
-
+# -- receipt images -----------------------------------------------------------
 def _resized(image: Image.Image, scale: float) -> Image.Image:
     if scale == 1.0:
         return image
@@ -462,64 +323,189 @@ def _slices(image: Image.Image, origin: str) -> list[Image.Image]:
     return pieces
 
 
-def _receipt_pages(
+
+# -- drawing (ReportLab) ------------------------------------------------------
+# Text is drawn as PDF text, so the index and captions can be searched, copied
+# and zoomed; only the receipts themselves are images. Layout constants above
+# are pixels at PAGE_DPI (the resolution receipt images are sized for); PT turns
+# them into PDF points.
+PT = 72 / PAGE_DPI
+_FONT_NAME = "NarmadaText"
+
+
+def _register_font(hint: str) -> str:
+    """The render font, embedded as Unicode; Helvetica (Latin-1 only) if none loads."""
+    if _FONT_NAME in pdfmetrics.getRegisteredFontNames():
+        return _FONT_NAME
+    found = find_render_font(hint)
+    if found is not None:
+        try:
+            pdfmetrics.registerFont(TTFont(_FONT_NAME, str(found)))
+            return _FONT_NAME
+        except Exception:  # an .otf/.ttc ReportLab cannot embed: fall back
+            pass
+    return "Helvetica"
+
+
+def _fit(text: str, font: str, size: float, limit: float) -> str:
+    """Shorten with an ellipsis until `text` fits in `limit` points."""
+    if pdfmetrics.stringWidth(text, font, size) <= limit:
+        return text
+    while text and pdfmetrics.stringWidth(text + "…", font, size) > limit:
+        text = text[:-1]
+    return text.rstrip() + "…"
+
+
+def _draw_index(c: canvas.Canvas, model: IndexModel, font: str) -> None:
+    left, right = MARGIN * PT, (PAGE_W - MARGIN) * PT
+    top = (PAGE_H - MARGIN) * PT
+    number_x, date_x, category_x = left, left + 90 * PT, left + 330 * PT
+    detail_x, amount_right = left + 720 * PT, right - 130 * PT
+
+    chunks = [
+        model.entries[i : i + INDEX_ROWS_PER_PAGE]
+        for i in range(0, max(len(model.entries), 1), INDEX_ROWS_PER_PAGE)
+    ] or [[]]
+    for position, chunk in enumerate(chunks):
+        c.setFont(font, 20)
+        c.drawString(left, top - 20, _fit(model.title, font, 20, right - left))
+        c.setFont(font, 10)
+        c.drawString(
+            left,
+            top - 40,
+            f"{len(model.entries)} entr{'y' if len(model.entries) == 1 else 'ies'}"
+            f" · page {position + 1} of {len(chunks)} of the index",
+        )
+
+        y = top - 70
+        c.setFont(font, 9.5)
+        c.drawString(number_x, y, "#")
+        c.drawString(date_x, y, "Date")
+        c.drawString(category_x, y, "Category")
+        c.drawString(detail_x, y, "Expense Detail")
+        c.drawRightString(amount_right, y, "Amount")
+        c.drawRightString(right, y, "Page")
+        c.setLineWidth(0.7)
+        c.line(left, y - 6, right, y - 6)
+
+        c.setFont(font, 10.5)
+        y -= 22
+        for entry in chunk:
+            c.drawString(number_x, y, str(entry.number))
+            c.drawString(date_x, y, entry.date)
+            c.drawString(
+                category_x,
+                y,
+                _fit(entry.category, font, 10.5, detail_x - category_x - 8),
+            )
+            c.drawString(
+                detail_x,
+                y,
+                _fit(entry.detail, font, 10.5, amount_right - 90 - detail_x),
+            )
+            c.drawRightString(amount_right, y, _fit(entry.amount, font, 10.5, 90))
+            c.drawRightString(right, y, str(entry.page))
+            # The whole row jumps to the receipt's first page.
+            c.linkAbsolute("", _anchor(entry.page), (left, y - 4, right, y + 11))
+            y -= INDEX_ROW_H * PT
+
+        if position == len(chunks) - 1 and model.totals:
+            c.line(left, y + 6, right, y + 6)
+            y -= 12
+            c.setFont(font, 13)
+            c.drawString(left, y, "Total")
+            c.drawRightString(right, y, _fit(model.totals, font, 13, right - left - 60))
+        c.showPage()
+
+
+def _anchor(page: int) -> str:
+    return f"page{page}"
+
+
+def _placeholder_lines(row: Mapping, font: str, size: float, width: float) -> list[str]:
+    """The text kept for an entry with no image, wrapped and capped."""
+    lines: list[str] = []
+    for paragraph in str(_field(row, "ocr_text") or "").splitlines():
+        lines.extend(simpleSplit(render._sanitize(paragraph), font, size, width) or [""])
+    if len(lines) > PLACEHOLDER_MAX_LINES:
+        lines = lines[:PLACEHOLDER_MAX_LINES] + ["…"]
+    return lines
+
+
+def _draw_receipt(
+    c: canvas.Canvas,
     row: Mapping,
     position: int,
     total: int,
-    source: PageSource,
+    origin: str,
+    pieces: list[Image.Image],
+    first_page: int,
     default_currency: str,
-    fonts: _Fonts,
-) -> list[Image.Image]:
+    font: str,
+) -> None:
     date, category, detail, amount = _entry_fields(row, default_currency)
     heading = " · ".join(
         part for part in (f"{position} / {total}", date, category) if part
     )
     subject = " · ".join(part for part in (detail, amount) if part)
     entry_id = _field(row, "id")
-    meta = ORIGIN_LABELS[source.origin] + (
-        f" · ID {entry_id}" if entry_id is not None else ""
-    )
+    meta = ORIGIN_LABELS[origin] + (f" · ID {entry_id}" if entry_id is not None else "")
 
-    image = source.image if source.image is not None else _placeholder(row, fonts)
-    pieces = _slices(image, source.origin)
-
-    limit = PAGE_W - 2 * MARGIN
-    pages = []
-    for number, piece in enumerate(pieces, start=1):
-        page = _blank()
-        draw = ImageDraw.Draw(page)
+    left, top = MARGIN * PT, (PAGE_H - MARGIN) * PT
+    limit = (PAGE_W - 2 * MARGIN) * PT
+    for number, piece in enumerate(pieces or [None], start=1):
+        c.bookmarkPage(_anchor(first_page + number - 1))
         if number == 1:
-            draw.text(
-                (MARGIN, MARGIN),
-                _fit(draw, heading, fonts(40), limit),
-                font=fonts(40),
-                fill=0,
-            )
-            draw.text(
-                (MARGIN, MARGIN + 58),
-                _fit(draw, subject, fonts(34), limit),
-                font=fonts(34),
-                fill=0,
-            )
-            draw.text(
-                (MARGIN, MARGIN + 110),
-                _fit(draw, meta, fonts(26), limit),
-                font=fonts(26),
-                fill=0,
-            )
-            top = MARGIN + CAPTION_H
+            c.setFont(font, 14.4)
+            c.drawString(left, top - 14, _fit(heading, font, 14.4, limit))
+            c.setFont(font, 12.2)
+            c.drawString(left, top - 35, _fit(subject, font, 12.2, limit))
+            c.setFont(font, 9.4)
+            c.drawString(left, top - 53, _fit(meta, font, 9.4, limit))
+            body_top = top - CAPTION_H * PT
         else:
             line = f"{position} / {total} · {detail} (continued {number}/{len(pieces)})"
-            draw.text(
-                (MARGIN, MARGIN),
-                _fit(draw, line, fonts(30), limit),
-                font=fonts(30),
-                fill=0,
+            c.setFont(font, 10.8)
+            c.drawString(left, top - 11, _fit(line, font, 10.8, limit))
+            body_top = top - CONTINUATION_CAPTION_H * PT
+
+        if piece is None:
+            c.setFont(font, 14.4)
+            c.drawString(left, body_top - 14, "No image on file for this entry.")
+            lines = _placeholder_lines(row, font, 10.8, limit)
+            if lines:
+                c.setFont(font, 10.8)
+                c.drawString(left, body_top - 36, "Text recorded when it was saved:")
+                text = c.beginText(left, body_top - 58)
+                text.setFont(font, 10.8, leading=15.8)
+                text.textLines(lines)
+                c.drawText(text)
+        else:
+            width, height = piece.width * PT, piece.height * PT
+            c.drawImage(
+                ImageReader(piece),
+                (PAGE_W * PT - width) / 2,
+                body_top - height,
+                width,
+                height,
             )
-            top = MARGIN + CONTINUATION_CAPTION_H
-        page.paste(piece, ((PAGE_W - piece.width) // 2, top))
-        pages.append(_binarize(page))
-    return pages
+        c.showPage()
+
+
+def _pieces(source: PageSource) -> list[Image.Image]:
+    """The images an entry's pages show; empty for the text placeholder."""
+    if source.image is None:
+        return []
+    pieces = _slices(source.image, source.origin)
+    if source.origin == "original":
+        return pieces  # already dithered by _slices
+    # Scans and renders are black on white: pure black and white compresses best
+    # and keeps text crisp where a JPEG would blur it.
+    return [_binarize(piece) for piece in pieces]
+
+
+def _binarize(image: Image.Image) -> Image.Image:
+    return image.convert("L").point(lambda value: 255 if value >= THRESHOLD else 0)
 
 
 # -- the export ---------------------------------------------------------------
@@ -541,9 +527,10 @@ def write_pdf(
     """Write the index and every receipt to `path`; return what was written.
 
     `rows` keep the order they are given, so the PDF lines up with a CSV made from
-    the same query. Safe to run on a worker thread: it touches no widgets. Pages
-    are all built before anything is written, and the file lands by rename, so a
-    cancel or a failure never leaves a partial PDF or damages an earlier one.
+    the same query. Safe to run on a worker thread: it touches no widgets. Every
+    page's content is prepared before anything is written, and the file lands by
+    rename, so a cancel or a failure never leaves a partial PDF or damages an
+    earlier one.
     """
     rows = list(rows)
     if not rows:
@@ -552,41 +539,46 @@ def write_pdf(
     path = Path(path)
     total = len(rows)
     currency = config.currency
-    fonts = _Fonts(str(config.email_render.get("font_path") or ""))
     first_receipt_page = index_pages_needed(total) + 1
 
-    receipt_pages: list[Image.Image] = []
+    prepared: list[tuple[str, list[Image.Image]]] = []
     entry_pages: list[int] = []
     origins: Counter = Counter()
+    page = first_receipt_page
 
     with MailboxCache() as mailboxes:
         for position, row in enumerate(rows, start=1):
             _check(cancel)
             source = resolve_image(row, config, mailboxes)
             origins[source.origin] += 1
-            entry_pages.append(first_receipt_page + len(receipt_pages))
-            receipt_pages.extend(
-                _receipt_pages(row, position, total, source, currency, fonts)
-            )
+            pieces = _pieces(source)
+            prepared.append((source.origin, pieces))
+            entry_pages.append(page)
+            page += max(1, len(pieces))
             if progress is not None:
                 progress(position, total)
     _check(cancel)
 
     model = index_model(rows, entry_pages, start, end, currency)
-    pages = _index_pages(model, fonts) + receipt_pages
+    font = _register_font(str(config.email_render.get("font_path") or ""))
 
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".part")
     try:
-        pages[0].save(
-            partial,
-            "PDF",
-            save_all=True,
-            append_images=pages[1:],
-            resolution=float(PAGE_DPI),
-            title=model.title,
-            producer=APP_TITLE,
-        )
+        # ReportLab writes nothing until save(), so the file appears in one go.
+        c = canvas.Canvas(str(partial), pagesize=A4, pageCompression=1)
+        c.setTitle(model.title)
+        c.setCreator(APP_TITLE)
+        c.setProducer(APP_TITLE)
+        # ReportLab always writes these keys; empty, they carry no personal data.
+        c.setAuthor("")
+        c.setSubject("")
+        _draw_index(c, model, font)
+        for position, (row, (origin, pieces), first) in enumerate(
+            zip(rows, prepared, entry_pages), start=1
+        ):
+            _draw_receipt(c, row, position, total, origin, pieces, first, currency, font)
+        c.save()
         os.replace(partial, path)
     except BaseException:
         partial.unlink(missing_ok=True)
@@ -595,7 +587,7 @@ def write_pdf(
     return AttachmentResult(
         path=path,
         entries=total,
-        pages=len(pages),
+        pages=page - 1,
         by_origin=origins,
         entry_ids=[_field(row, "id") for row in rows],
         entry_pages=entry_pages,

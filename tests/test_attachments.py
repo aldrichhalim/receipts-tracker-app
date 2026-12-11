@@ -339,16 +339,26 @@ class TestWritePdf:
     def test_the_pdf_carries_no_author(self, tmp_path, config, out):
         write_pdf(self.entries(tmp_path, 1), out, config, start="a", end="b")
         pdf = out.read_bytes()
-        assert b"/Author" not in pdf
-        assert "Narmada".encode("utf-16-be") in pdf
+        author = re.search(rb"/Author\s*\(([^)]*)\)", pdf)
+        assert author is None or author.group(1) == b""
+        assert b"Narmada" in pdf or "Narmada".encode("utf-16-be") in pdf
 
-    def test_pages_are_compressed_one_bit_images(self, tmp_path, config, out):
+    def test_text_is_real_text_and_receipts_are_lossless_images(
+        self, tmp_path, config, out
+    ):
         write_pdf(self.entries(tmp_path, 5), out, config, start="a", end="b")
         pdf = out.read_bytes()
-        assert b"CCITTFaxDecode" in pdf
-        assert b"DCTDecode" not in pdf
-        # 5 receipt pages + 1 index at A4/200dpi would be ~3 MB uncompressed.
+        # An embedded font with a Unicode map: the index can be searched and copied.
+        assert b"/FontFile2" in pdf and b"/ToUnicode" in pdf
+        # Only the receipts are images (the five test scans are identical, and
+        # ReportLab stores an identical image once).
+        assert 1 <= len(re.findall(rb"/Subtype\s*/Image", pdf)) <= 5
+        assert b"DCTDecode" not in pdf  # JPEG would blur the receipt text
         assert len(pdf) < 400_000
+
+    def test_each_index_row_links_to_its_receipt(self, tmp_path, config, out):
+        write_pdf(self.entries(tmp_path, 3), out, config, start="a", end="b")
+        assert len(re.findall(rb"/Subtype\s*/Link", out.read_bytes())) == 3
 
     def test_text_the_font_cannot_draw_does_not_break_the_export(
         self, tmp_path, config, out

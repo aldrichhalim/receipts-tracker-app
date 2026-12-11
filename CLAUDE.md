@@ -191,15 +191,25 @@ unchanged). No Tk import, like `report.py`. Non-obvious rules:
   decode or a Message-ID the mailbox lacks.
 - **Rows keep the order they are given** (`entries_between`: date, then id), so
   entry *n* in the PDF is CSV row *n*. Do not sort inside the module.
-- **Pages are 1-bit A4 at 200 dpi** so Pillow writes CCITT G4: crisp text and a
-  few MB for ~170 receipts, where JPEG pages blur text. Scans and renders are
-  thresholded (`THRESHOLD`); a camera photo (`original`) is dithered instead. A
+- **Drawn with ReportLab (A4): text is PDF text, only receipts are images.**
+  The index, captions, totals and the "no image" placeholder are real text in
+  the embedded render font, so they can be searched and copied, and each index
+  row links to its receipt. Receipt images are sized in pixels at `PAGE_DPI`
+  (200; `PT` converts the layout to points). Scans and renders are thresholded
+  (`THRESHOLD`) to pure black and white and stored losslessly (Flate, never
+  JPEG, which blurs text); a camera photo (`original`) is dithered instead. A
   receipt too tall to stay above `MIN_FIT_FRACTION` of its full-width size is
   sliced across continuation pages rather than shrunk.
-- **All pages are built before anything is written**, then renamed into place
-  from `<name>.part`: a cancel (`Cancelled`, checked before every entry) or a
-  failure leaves no partial file and does not touch an earlier PDF. No author is
-  written, so the PDF carries no personal metadata.
+- **Size trade:** ReportLab cannot write 1-bit CCITT G4 images the way the old
+  Pillow export did (it stores 8-bit grayscale), so a PDF is about twice the
+  size: ~3 MB for ~120 receipts. Identical images are stored once.
+- **ReportLab is pinned to 5.0.1, not the latest:** 5.1+ requires Pillow 13,
+  and Pillow is pinned under the whole imaging/OCR pipeline. Bump them together.
+- **Every image is prepared before anything is written**, and ReportLab writes
+  nothing until `save()`, into `<name>.part`, then renamed into place: a cancel
+  (`Cancelled`, checked before every entry) or a failure leaves no partial file
+  and does not touch an earlier PDF. ReportLab always writes `/Author` and
+  `/Subject`; they are set empty, so the PDF carries no personal metadata.
 - **UI:** `AttachmentsDialog` subclasses `ReportDialog`, which exposes its
   wording, file type and write step as class-level hooks. The export runs on a
   worker thread that touches no widgets and reports through a queue; the window

@@ -23,6 +23,7 @@ dependencies = [
     "pillow-heif==1.5.0",                # optional: lets the app open iPhone .HEIC photos
     "numpy==2.5.1",
     "beautifulsoup4==4.15.0",            # HTML e-receipt bodies; .mbox itself uses stdlib `mailbox`
+    "reportlab==5.0.1",                  # the attachments PDF: real text, images only for receipts
 ]
 
 [project.optional-dependencies]
