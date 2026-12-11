@@ -62,8 +62,9 @@ _FALLBACK_BINARIES = (
 
 
 def find_tesseract_binary() -> Path | None:
-    # PyInstaller flattens collected binaries next to the bundled dylibs, so
-    # check the flat layout as well as the tidy prefix-style one.
+    # The app bundle uses the prefix-style tesseract/bin/tesseract (a private
+    # library folder; see stage_tesseract in the spec). The flat layout is what
+    # older builds used.
     for relative in (
         ("tesseract",),
         ("bin", "tesseract"),

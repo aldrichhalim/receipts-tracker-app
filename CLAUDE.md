@@ -360,10 +360,19 @@ pipeline defaults change.
 `resources.py` is the only place that knows about PyInstaller layout. It probes
 several roots (`sys._MEIPASS`, plus sibling `Resources`/`Frameworks`) and
 several tesseract layouts, falling back to `PATH` and Homebrew locations. The
-spec deliberately places the tesseract binary at the **root** of the collected
-tree so it sits beside the dylibs PyInstaller rewrites to `@loader_path`. Moving
-it into a subdirectory breaks the rpath. OCR passes `--tessdata-dir` explicitly
-rather than trusting `TESSDATA_PREFIX`.
+spec gives tesseract a **private `tesseract/bin` + `tesseract/lib`** and must keep
+it out of PyInstaller's binary handling. The opencv-python wheel ships its own
+`libtesseract`, `libleptonica`, `libarchive` and image codecs under the same
+names; collected as an ordinary binary (the old layout, at the root), Homebrew's
+tesseract was linked against OpenCV's copies and aborted on a missing symbol as
+soon as Homebrew's version drifted (5.5.5 did). `stage_tesseract()` copies the
+binary and its whole non-system library chain, rewrites every load path to
+`@loader_path`, re-signs ad hoc, and fails the build if anything still points at
+Homebrew. The files go to `COLLECT` as `DATA` **after** `Analysis`, because
+Analysis reclassifies Mach-O data as binaries and rewrites the paths back to the
+shared `Frameworks` root. They land in `Contents/Resources/tesseract` (symlinked
+from `Frameworks`), which `resources.py` already probes. OCR passes
+`--tessdata-dir` explicitly rather than trusting `TESSDATA_PREFIX`.
 
 ### UI threading
 

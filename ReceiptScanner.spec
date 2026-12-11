@@ -102,6 +102,93 @@ def find_tessdata(binary, languages):
     )
 
 
+# Load paths that point at the OS, which is always there, and need no bundling.
+_SYSTEM_PREFIXES = ("/usr/lib/", "/System/")
+_LIB_DIRS = (Path("/opt/homebrew/lib"), Path("/usr/local/lib"), Path("/opt/local/lib"))
+
+
+def _load_commands(path):
+    """The libraries a Mach-O file links against, as written in it (not its own id)."""
+    lines = subprocess.run(
+        ["otool", "-L", str(path)], capture_output=True, text=True, check=True
+    ).stdout.splitlines()[1:]
+    names = [line.strip().split(" (compatibility")[0] for line in lines if line.strip()]
+    own_id = subprocess.run(
+        ["otool", "-D", str(path)], capture_output=True, text=True, check=True
+    ).stdout.splitlines()[1:]
+    return [n for n in names if n not in own_id and not n.startswith(_SYSTEM_PREFIXES)]
+
+
+def _locate(name, referrer):
+    """The file a load command means. @rpath/@loader_path are looked up beside the
+    library that asked, then in the usual package-manager lib directories."""
+    if not name.startswith("@"):
+        return Path(name).resolve()
+    base = name.split("/", 1)[1]
+    for folder in (referrer.parent, *_LIB_DIRS):
+        if (folder / base).is_file():
+            return (folder / base).resolve()
+    raise SystemExit(f"Cannot find {name} (needed by {referrer})")
+
+
+def stage_tesseract(binary, stage):
+    """Copy tesseract and its whole non-system library chain into stage/bin and
+    stage/lib, pointing every load path at the copies, and return data entries.
+
+    The opencv-python wheel ships its own libtesseract, libleptonica, libarchive
+    and image codecs under the same names. Collected as an ordinary binary,
+    PyInstaller merges same-named libraries, so Homebrew's tesseract ends up
+    loading OpenCV's builds and aborts on a missing symbol whenever the two
+    versions drift apart. A private bin/ + lib/ folder, collected as data, keeps
+    the two sets apart. Nothing in it may still reference Homebrew.
+    """
+    shutil.rmtree(stage, ignore_errors=True)
+    (stage / "bin").mkdir(parents=True)
+    (stage / "lib").mkdir()
+
+    staged = {stage / "bin" / "tesseract": binary}
+    queue = [binary]
+    seen = {binary}
+    while queue:  # walk the dependency chain
+        current = queue.pop()
+        for name in _load_commands(current):
+            found = _locate(name, current)
+            target = stage / "lib" / Path(name).name
+            staged[target] = found
+            if found not in seen:
+                seen.add(found)
+                queue.append(found)
+
+    for target, source in staged.items():
+        shutil.copy2(source, target)
+        target.chmod(0o755)  # Homebrew installs read-only; install_name_tool writes
+
+    for target, source in staged.items():
+        to_lib = "@loader_path/../lib/" if target.parent.name == "bin" else "@loader_path/"
+        args = []
+        for name in _load_commands(source):
+            args += ["-change", name, to_lib + Path(name).name]
+        if target.parent.name == "lib":
+            args += ["-id", "@loader_path/" + target.name]
+        if args:
+            subprocess.run(["install_name_tool", *args, str(target)], check=True,
+                           capture_output=True)
+        # Editing load commands invalidates the signature; arm64 refuses to run
+        # unsigned code, so sign ad hoc as PyInstaller does for what it collects.
+        subprocess.run(["codesign", "--force", "--sign", "-", str(target)], check=True,
+                       capture_output=True)
+
+    for target in staged:
+        leaks = [n for n in _load_commands(target) if not n.startswith("@loader_path/")]
+        if leaks:
+            raise SystemExit(f"{target.name} still loads {leaks} from outside the bundle")
+
+    return [
+        (f"tesseract/{target.parent.name}/{target.name}", str(target), "DATA")
+        for target in staged
+    ]
+
+
 def read_version():
     """The app's version, from the one place it is defined.
 
@@ -150,9 +237,13 @@ print(f"[spec] version:   {VERSION}")
 ICON = build_icns(ICON_SOURCE, Path(tempfile.mkdtemp(prefix="icon-")) / "icon.icns")
 print(f"[spec] icon:      {ICON_SOURCE.name} -> {ICON.name}")
 
-# The binary goes in the root of the collected tree, alongside the dylibs
-# PyInstaller pulls in for it, so its rewritten load paths resolve.
-binaries = [(str(TESSERACT), ".")]
+# Tesseract travels in its own tesseract/bin + tesseract/lib (see stage_tesseract).
+# It is handed to COLLECT as DATA after Analysis: Analysis would reclassify the
+# Mach-O files as binaries and rewrite their load paths back to the shared
+# Frameworks root, where OpenCV's same-named libraries win again.
+TESSERACT_TOC = stage_tesseract(TESSERACT, Path(SPECPATH) / "build" / "tesseract-stage")
+print(f"[spec] tesseract bundle: {len(TESSERACT_TOC) - 1} private libraries")
+binaries = []
 
 datas = [(str(TESSDATA / f"{lang}.traineddata"), "tessdata") for lang in BUNDLE_LANGUAGES]
 datas.append(("config.default.json", "."))
@@ -197,6 +288,7 @@ coll = COLLECT(
     exe,
     a.binaries,
     a.datas,
+    TESSERACT_TOC,
     strip=False,
     upx=False,
     upx_exclude=[],
