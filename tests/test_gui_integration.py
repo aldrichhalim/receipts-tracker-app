@@ -242,3 +242,47 @@ def test_editing_a_saved_entry_updates_it_in_place(app, store, tmp_path):
     assert row["amount"] == 45000.0
     assert status(app).startswith("Updated")
     assert "existing" not in status(app)
+
+
+def test_same_title_and_day_with_another_amount_asks_and_can_be_declined(
+    app, store, tmp_path, monkeypatch
+):
+    # Same sender and day, so the same title, but different amounts: a card charge
+    # and an app receipt for one trip look like this. Declining must save nothing.
+    app.mailbox_path = mailbox(tmp_path, "44.000", "64.500")
+    app.add_mailbox()
+    process_everything(app)
+    save_item(app, 0)
+
+    asked = []
+    monkeypatch.setattr(
+        app_module().messagebox, "askyesno", lambda t, m, **k: asked.append(m) or False
+    )
+    save_item(app, 1)
+    assert len(store.recent()) == 1
+    assert asked and "already" in asked[0]
+
+
+def test_a_card_paid_app_receipt_asks_before_saving(app, store, tmp_path, monkeypatch):
+    html = (
+        "<table><tr><td>Booking ID: A-B7QOX0ZZWW12AV</td></tr>"
+        "<tr><td>Total Paid</td><td>Rp64.000</td></tr>"
+        "<tr><td>9999</td><td>64.000</td></tr></table>"
+    )
+    app.mailbox_path = build_mbox(
+        tmp_path / "in.mbox", [make_message(sender="Grab <g@grab.com>", html=html)]
+    )
+    app.add_mailbox()
+    process_everything(app)
+    asked = []
+    monkeypatch.setattr(
+        app_module().messagebox, "askyesno", lambda t, m, **k: asked.append(m) or False
+    )
+    save_item(app, 0)
+    assert store.recent() == [] and "Paid by card" in asked[0]
+
+
+def app_module():
+    from receiptscanner import app as appmod
+
+    return appmod

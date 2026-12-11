@@ -25,7 +25,7 @@ from .config import Config
 from .imaging import ScanResult
 from .mail import EmailReceipt
 from .ocr import OcrResult, run_ocr
-from .parsing import ParsedReceipt, parse_receipt
+from .parsing import ParsedReceipt, email_warning, parse_email_rows, parse_receipt
 
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -40,6 +40,7 @@ class PipelineOutput:
     email: EmailReceipt | None = None
     source_path: Path | None = None
     rendered: bool = False  # image was drawn from the markup, not photographed
+    warning: str = ""  # why saving this could count money twice; asked before saving
 
     @property
     def has_image(self) -> bool:
@@ -234,23 +235,35 @@ def process_email(
         stages=["rendered from email markup", "OCR"],
     )
 
-    report("Running OCR")
-    options = dict(config.ocr)
-    options["psm"] = config.email_render.get("psm", options.get("psm", 6))
-    ocr = run_ocr(rendered, options)
-
     report("Reading fields")
-    suggestion = parse_receipt(
-        ocr.text,
+    # The markup's own strings are exact; OCR of our render is only the fallback
+    # for an e-receipt whose amount is not in a recognised label/value row.
+    rows = receipt.rows()
+    suggestion = parse_email_rows(
+        rows,
         config.categories,
         fallback_date=receipt.date_iso,
         default_currency=config.currency,
     )
-    # The message body names its merchant far more reliably than OCR of a render
-    # or a header-line guess, so it still wins here.
-    merchant = receipt.merchant_guess()
-    if merchant:
-        suggestion.name = merchant
+    if suggestion is not None:
+        text = "\n".join(" ".join(row) for row in rows)
+        ocr = OcrResult(text=text, mean_confidence=100.0, word_count=len(text.split()), lang="email")
+    else:
+        report("Running OCR")
+        options = dict(config.ocr)
+        options["psm"] = config.email_render.get("psm", options.get("psm", 6))
+        ocr = run_ocr(rendered, options)
+        suggestion = parse_receipt(
+            ocr.text,
+            config.categories,
+            fallback_date=receipt.date_iso,
+            default_currency=config.currency,
+        )
+        # The message body names its merchant far more reliably than OCR of a
+        # render, so it wins over the OCR guess.
+        suggestion.name = receipt.merchant_guess() or suggestion.name
+    if not suggestion.name:
+        suggestion.name = receipt.merchant_guess()
 
     return PipelineOutput(
         ocr=ocr,
@@ -260,4 +273,5 @@ def process_email(
         email=receipt,
         source_path=scanned_path,
         rendered=True,
+        warning=email_warning(rows),
     )

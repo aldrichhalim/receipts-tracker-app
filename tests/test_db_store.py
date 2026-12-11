@@ -244,3 +244,13 @@ class TestSummaryByCurrency:
         store.save(make_record(name="a", amount=5.0, currency="USD"))
         (row,) = store.entries_between("2026-01-01", "2026-12-31")
         assert row["currency"] == "USD"
+
+
+def test_find_same_title_ignores_amount_case_and_spacing(store):
+    from helpers import make_record
+
+    store.save(make_record(name="Grab  A-X1", amount=58000.0, entry_date="2026-11-28"))
+    store.save(make_record(name="Other", amount=58000.0, entry_date="2026-11-28"))
+    store.save(make_record(name="grab a-x1", amount=1.0, entry_date="2026-11-29"))
+    found = store.find_same_title("GRAB A-X1", "2026-11-28")
+    assert [row["amount"] for row in found] == [58000.0]

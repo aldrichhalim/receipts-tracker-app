@@ -150,7 +150,8 @@ class TestProcessEmailEndToEnd:
         "<table>"
         "<tr><td>Fare</td><td>33.500</td></tr>"
         "<tr><td>Platform Fee</td><td>10.500</td></tr>"
-        "<tr><td>Total Paid</td><td>44.000</td></tr>"
+        # Not a label parse_email_rows knows, so this markup goes through OCR.
+        "<tr><td>Grand Total</td><td>44.000</td></tr>"
         "</table>"
     )
 
@@ -169,6 +170,7 @@ class TestProcessEmailEndToEnd:
 
     def test_the_total_survives_the_round_trip(self, processed):
         _, out = processed
+        assert out.ocr.lang != "email"  # really went through Tesseract
         assert out.suggestion.amount == "44000"
 
     def test_the_fallback_date_comes_from_the_message_header(self, processed):

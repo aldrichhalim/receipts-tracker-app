@@ -27,7 +27,7 @@ from typing import Any, Sequence
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from .mail import EmailReceipt, structured_rows
+from .mail import EmailReceipt
 from .resources import find_render_font
 
 # Mirrors config.BUILTIN_DEFAULTS["email_render"]; used when a caller passes a
@@ -202,15 +202,8 @@ def render_email(receipt: EmailReceipt, options: dict[str, Any]) -> np.ndarray:
     """
     settings = {**DEFAULTS, **(options or {})}
 
-    markup = receipt.body_html.strip()
-    if markup:
-        rows = structured_rows(markup)
-    else:
-        # No HTML part at all: the plain-text body is still worth drawing.
-        rows = [[line] for line in receipt.body_text.splitlines() if line.strip()]
-
     cleaned = []
-    for row in rows:
+    for row in receipt.rows():
         cells = [text for text in (_sanitize(cell) for cell in row) if text]
         if cells:
             cleaned.append(cells)

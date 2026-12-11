@@ -98,6 +98,13 @@ class EmailReceipt:
     def date_iso(self) -> str:
         return self.date.date().isoformat() if self.date else ""
 
+    def rows(self) -> list[list[str]]:
+        """The body as rows of cells: the markup's, else one cell per text line."""
+        if self.body_html.strip():
+            return structured_rows(self.body_html)
+        # No HTML part at all: the plain-text body still has rows.
+        return [[line] for line in self.body_text.splitlines() if line.strip()]
+
     def merchant_guess(self) -> str:
         """Prefer an explicit merchant line, else fall back to the sender."""
         for line in self.body_text.splitlines():

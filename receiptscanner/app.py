@@ -20,7 +20,7 @@ from PIL import Image, ImageTk
 
 from . import APP_TITLE, __version__
 from .config import Config, ConfigError
-from .db import ReceiptStore
+from .db import ReceiptStore, dedupe_key
 from .imaging import SUPPORTED_EXTENSIONS, to_pil
 from .mail import EmailReceipt, MailboxError, iter_mbox
 from .ocr import OcrUnavailableError, describe_engine, get_engine
@@ -112,6 +112,7 @@ class Processed:
     scanned_preview: Image.Image | None = None
     original_preview: Image.Image | None = None
     scanned_path: Path | None = None
+    warning: str = ""  # PipelineOutput.warning: asked about before the first save
 
     @classmethod
     def from_output(cls, output: PipelineOutput, config: Config) -> "Processed":
@@ -132,6 +133,7 @@ class Processed:
             scanned_preview=scanned,
             original_preview=original,
             scanned_path=output.scanned_path,
+            warning=output.warning,
         )
 
 
@@ -1258,6 +1260,9 @@ class ReceiptScannerApp(tk.Tk):
                 processed.record.get("source_sha256") or ""
             )
 
+        if processed.warning:
+            item.detail = "Check before saving"
+            self._set_status(f"{item.name}: {processed.warning}")
         if existing is not None:
             item.detail = "Possible duplicate"
             self._set_status(
@@ -1500,6 +1505,34 @@ class ReceiptScannerApp(tk.Tk):
             "ocr_text": self.ocr_text.get("1.0", tk.END).strip(),
         }
 
+    def _confirm_not_double(self, processed: Processed, entry: dict[str, Any]) -> bool:
+        """Ask before a first save that could count one payment twice.
+
+        An identical title, amount and date is merged by the store on its own; a
+        same-title row with another amount (a booking charged in two parts, or a
+        receipt and its card charge) is not, so a human decides.
+        """
+        concerns = [processed.warning] if processed.warning else []
+        others = [
+            row
+            for row in self.store.find_same_title(entry["name"], entry["entry_date"])
+            if dedupe_key(dict(row)) != dedupe_key(entry)
+        ]
+        if others:
+            listed = ", ".join(
+                f"id {row['id']} ({_format_money(row['amount'] or 0, row['currency'])})"
+                for row in others
+            )
+            concerns.append(
+                f"“{entry['name']}” on {entry['entry_date']} is already saved "
+                f"with another amount: {listed}."
+            )
+        if not concerns:
+            return True
+        return messagebox.askyesno(
+            "Possible double entry", "\n\n".join(concerns) + "\n\nSave anyway?"
+        )
+
     def save_current(self) -> None:
         if self.current_index is None:
             self._set_status("Select a processed receipt first.")
@@ -1519,6 +1552,9 @@ class ReceiptScannerApp(tk.Tk):
         record.update(entry)
 
         previous_id = item.db_id
+        if previous_id is None and not self._confirm_not_double(item.processed, entry):
+            self._set_status("Not saved.")
+            return
         try:
             result = self.store.save(record, record_id=previous_id)
         except Exception as exc:

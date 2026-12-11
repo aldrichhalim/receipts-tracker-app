@@ -643,6 +643,111 @@ def guess_category(text: str, allowed: list[str]) -> str:
     return allowed[-1] if allowed else ""
 
 
+# E-receipts state their fields in label/value cells. Matched against the whole
+# label cell, best first, so "Subtotal" or "Fare" never passes for the total.
+EMAIL_AMOUNT_LABELS = (
+    "sejumlah",
+    "total payment",
+    "top up amount",
+    "total paid",
+    "total (incl. tax)",
+    "total",
+)
+EMAIL_NAME_LABELS = ("merchant / atm", "payment to", "company/product name", "transaction type")
+EMAIL_DATE_LABELS = ("pada tanggal", "transaction date")
+_GRAB_BOOKING = re.compile(r"\bA-[A-Z0-9]{10,}\b")
+_TIME = re.compile(r"\b(\d{1,2}):(\d{2})\b")
+_DROP_OFF = re.compile(r"Destination\s*•\s*(\d{1,2}):(\d{2})")
+_CARD_NOTIFICATION = re.compile(r"kartu kredit", re.IGNORECASE)
+_REVERSAL = re.compile(r"\b(reversal|void)\b", re.IGNORECASE)
+_CARD_METHOD = re.compile(r"\b(visa|mastercard)\b|\*{4,}\d{4}", re.IGNORECASE)
+
+
+def _labelled(rows: list[list[str]]) -> dict[str, str]:
+    """label (casefolded) -> value, first occurrence wins; ":" cells are dropped."""
+    found: dict[str, str] = {}
+    for row in rows:
+        cells = [cell.strip() for cell in row if cell.strip() not in ("", ":")]
+        if len(cells) >= 2:
+            found.setdefault(cells[0].rstrip(":").strip().casefold(), cells[-1])
+    return found
+
+
+def _first(labels: dict[str, str], wanted: tuple[str, ...]) -> str:
+    return next((labels[key] for key in wanted if labels.get(key)), "")
+
+
+def _is_app_receipt(text: str) -> bool:
+    """A ride/food app's own receipt, as opposed to the payment notification."""
+    return not _CARD_NOTIFICATION.search(text) and bool(
+        _GRAB_BOOKING.search(text) or _DROP_OFF.search(text)
+    )
+
+
+def parse_email_rows(
+    rows: list[list[str]],
+    categories: list[str],
+    fallback_date: str = "",
+    default_currency: str = "",
+) -> ParsedReceipt | None:
+    """Fields an e-receipt states outright, or None if it labels no amount.
+
+    Read from the markup's own strings, so an ID like A-B7QO0... is exact where
+    OCR of a render confuses O/0/Q. None tells the caller to fall back to OCR.
+    """
+    labels = _labelled(rows)
+    raw_amount = _first(labels, EMAIL_AMOUNT_LABELS)
+    tokens = _MONEY_TOKEN.findall(raw_amount)
+    amount = parse_number(tokens[0]) if tokens else None
+    if amount is None:
+        return None
+
+    text = "\n".join(" ".join(row) for row in rows)
+    currency = detect_currency(raw_amount, default_currency)
+    raw_date = _first(labels, EMAIL_DATE_LABELS)
+    entry_date = (
+        extract_date(raw_date, currency) or extract_date(text, currency) or fallback_date
+    )
+
+    # Titles follow the house convention so a card charge and the app's receipt
+    # for the same trip get the same title: "Grab <booking ID>", "Bluebird HHMM".
+    name = _first(labels, EMAIL_NAME_LABELS)
+    booking = _GRAB_BOOKING.search(text) if "grab" in text.casefold() else None
+    time = _TIME.search(raw_date) or _DROP_OFF.search(text)
+    if booking:
+        name = f"Grab {booking.group()}"
+    elif time and ("blue bird" in name.casefold() or _DROP_OFF.search(text)):
+        name = f"Bluebird {int(time.group(1)):02d}{time.group(2)}"
+
+    return ParsedReceipt(
+        entry_date=entry_date,
+        category=guess_category(text, categories),
+        name=name,
+        amount=format_amount(amount),
+        currency=currency,
+    )
+
+
+def email_warning(rows: list[list[str]]) -> str:
+    """Why saving this e-receipt as an expense could count money twice, or ""."""
+    text = "\n".join(" ".join(row) for row in rows)
+    if _CARD_NOTIFICATION.search(text) and _REVERSAL.search(text):
+        return (
+            "Card reversal: this refunds an earlier charge and is not an expense. "
+            "Remove the original charge instead of saving this."
+        )
+    # A row whose label is just four digits is Grab's "card ending in" line.
+    card_paid = _CARD_METHOD.search(text) or any(
+        row and re.fullmatch(r"\d{4}", row[0].strip()) for row in rows
+    )
+    if _is_app_receipt(text) and card_paid:
+        return (
+            "Paid by card: the card's own transaction notification is the entry for "
+            "this trip. Saving this receipt as well would count it twice."
+        )
+    return ""
+
+
 def parse_receipt(
     text: str,
     categories: list[str],

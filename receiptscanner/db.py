@@ -390,6 +390,20 @@ class ReceiptStore:
             (message_id,),
         ).fetchone()
 
+    def find_same_title(self, name: str, entry_date: str) -> list[sqlite3.Row]:
+        """Rows on that date whose title matches the way dedupe_key compares it.
+
+        Amount is ignored: a card charge and an app receipt for one booking share
+        a title but can differ in amount (a tip or fee charged separately).
+        """
+        title = _normalize_title(name)
+        if not title or not entry_date:
+            return []
+        rows = self._connection.execute(
+            "SELECT * FROM receipts WHERE entry_date=? ORDER BY id", (entry_date,)
+        ).fetchall()
+        return [row for row in rows if _normalize_title(row["name"]) == title]
+
     def entries_between(self, start: str, end: str) -> list[sqlite3.Row]:
         """Saved entries with entry_date in [start, end], both inclusive.
 

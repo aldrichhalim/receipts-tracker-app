@@ -132,8 +132,13 @@ that return the same `PipelineOutput`:
 
 - `process_image()` — a photo, whether added directly or pulled off an email.
 - `process_email()` — an HTML e-receipt with no photo of its own. `render.py`
-  draws the markup as an image, and that image goes through OCR like any other
-  receipt, so the review step always has something to look at.
+  draws the markup as an image so the review step always has something to look
+  at. Fields come **from the markup's own strings first**
+  (`parsing.parse_email_rows`: label cells such as `Sejumlah`, `Total Payment`,
+  `Total Paid`, `Merchant / ATM`, `Payment to`); OCR of the render runs only
+  when no labelled amount is found. OCR misread Grab booking IDs (`Q`/`O`/`0`/`@`)
+  often enough to break de-duplication, which is why this order matters. On the
+  exact path `ocr.lang` is `"email"` and the "OCR text" is the email text.
 
 `process_email` deliberately **skips `imaging.scan()`**: a render is already
 clean black on white, so page detection has no page to find, and the shadow /
@@ -251,10 +256,21 @@ NULLs).
   (a failed merge); on a failed *migration* the connection is closed, and
   closing rolls back by itself, so only `test_db_dedupe.py::TestAtomicity`
   actually proves it.
+- **Titles follow a house convention so both sources of one payment collide:**
+  `Grab <booking ID>` for a Grab card charge *and* its app receipt, `Bluebird
+  HHMM` for a Blue Bird card charge (time of the charge). The card or bank
+  notification is the entry; an app receipt is evidence for it.
+- **Double entries a key cannot catch are asked about, not merged.**
+  `email_warning()` flags a card reversal (a refund, not an expense) and an app
+  receipt paid by card (its card charge is the entry; a tip or fee can be a
+  second charge, so amounts differ). `_confirm_not_double` in `app.py` also asks
+  when the same title is already saved that day with another amount
+  (`ReceiptStore.find_same_title`). Both only run on an item's first save.
 - Known limit: the title is the weak link. The same charge titled two ways is
   two entries (BCA notifications are titled with the sender address, forwards
   and merchant-line variants differ), and a void/reversal with the same title,
-  amount and date merges into the original instead of cancelling it.
+  amount and date merges into the original instead of cancelling it (the
+  reversal warning is the guard: delete the original rather than save the void).
 
 ### Mailbox ingest (`mail.py`)
 
@@ -297,8 +313,9 @@ measures them, sizes a canvas to the content, then draws.
   the old text path on all five receipts.
 
 Be clear-eyed about the trade: the renderer draws text the app already holds, so
-OCR is re-reading our own drawing and cannot beat parsing that text directly.
-What it buys is a picture to review against, and the 2-cell layout rule. Judge
+OCR re-reading our own drawing cannot beat parsing that text directly — which is
+why `process_email` now parses the text first and uses OCR only as a fallback.
+The render's job is the picture to review against (and the attachment PDF). Judge
 changes here against `--self-test data/Unread.mbox`, not by eye.
 
 ### Branding and the app icon
